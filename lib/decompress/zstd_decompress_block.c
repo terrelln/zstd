@@ -907,7 +907,8 @@ ZSTD_safecopy(BYTE* op, const BYTE* const oend_w, BYTE const* ip, size_t length,
 
 /* ZSTD_safecopyDstBeforeSrc():
  * This version allows overlap with dst before src, or handles the non-overlap case with dst after src
- * Kept separate from more common ZSTD_safecopy case to avoid performance impact to the safecopy common case */
+ * Kept separate from more common ZSTD_safecopy case to avoid performance impact to the safecopy common case
+ * Both op & ip must be in the same object, and op + length <= oend. */
 static void ZSTD_safecopyDstBeforeSrc(BYTE* op, const BYTE* ip, size_t length)
 {
     ptrdiff_t const diff = op - ip;
@@ -922,10 +923,11 @@ static void ZSTD_safecopyDstBeforeSrc(BYTE* op, const BYTE* ip, size_t length)
     /* ZSTD_wildcopy() may write up to WILDCOPY_OVERLENGTH-1 bytes past its length.
      * Those bytes must not land on source bytes the leftover loop has yet to read,
      * so src must be at least WILDCOPY_OVERLENGTH bytes ahead of dst. */
-    if (op <= oend - WILDCOPY_OVERLENGTH && diff <= -WILDCOPY_OVERLENGTH) {
-        ZSTD_wildcopy(op, ip, (size_t)(oend - WILDCOPY_OVERLENGTH - op), ZSTD_no_overlap);
-        ip += oend - WILDCOPY_OVERLENGTH - op;
-        op += oend - WILDCOPY_OVERLENGTH - op;
+    if (length >= WILDCOPY_OVERLENGTH && diff <= -WILDCOPY_OVERLENGTH) {
+        size_t const wildLength = length - WILDCOPY_OVERLENGTH;
+        ZSTD_wildcopy(op, ip, wildLength, ZSTD_no_overlap);
+        ip += wildLength;
+        op += wildLength;
     }
 
     /* Handle the leftovers. */
