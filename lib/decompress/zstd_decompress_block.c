@@ -846,13 +846,23 @@ static BYTE* ZSTD_outputBase(BYTE* dst, ptrdiff_t dstOffset)
  * The largest ptrdiff_t, without requiring <stdint.h>, which isn't available in C89. */
 #define ZSTD_PTRDIFF_MAX ((ptrdiff_t)((size_t)-1 >> 1))
 
+/* ZSTD_OUTPUT_LIMIT :
+ * The largest value of oend, as an offset from prefixStart. It leaves enough
+ * headroom that op + sequenceLength + WILDCOPY_OVERLENGTH can be computed for any
+ * 0 <= op <= oend, and any sequence, without overflowing a ptrdiff_t.
+ * sequenceLength < (1<<18), see below. This is only relevant for history +
+ * output buffers that are within 256KB of ZSTD_PTRDIFF_MAX (>= 2GB - 256KB on 32-bit),
+ * for which the last few bytes of output can't be used.
+ */
+#define ZSTD_OUTPUT_LIMIT (ZSTD_PTRDIFF_MAX - (1 << 18) - WILDCOPY_OVERLENGTH)
+
 /* ZSTD_outputEnd() :
  * @return the offset of the end of a dst buffer of @p dstCapacity bytes whose start is
- * at offset @p opStart, limited so that it can't overflow a ptrdiff_t. */
+ * at offset @p opStart, limited to ZSTD_OUTPUT_LIMIT. */
 static ptrdiff_t ZSTD_outputEnd(ptrdiff_t opStart, size_t dstCapacity)
 {
-    assert(opStart >= 0);
-    return opStart + (ptrdiff_t)MIN(dstCapacity, (size_t)(ZSTD_PTRDIFF_MAX - opStart));
+    assert(0 <= opStart && opStart <= ZSTD_OUTPUT_LIMIT);   /* checked by ZSTD_decompressBlock_internal() */
+    return opStart + (ptrdiff_t)MIN(dstCapacity, (size_t)(ZSTD_OUTPUT_LIMIT - opStart));
 }
 
 /* Sequence execution & pointer arithmetic
@@ -880,18 +890,18 @@ static ptrdiff_t ZSTD_outputEnd(ptrdiff_t opStart, size_t dstCapacity)
  *     is known to be inside of the output buffer.
  *
  * Why the ptrdiff_t arithmetic cannot overflow, by construction (no checked math in the hot loop):
- *   - 0 <= op <= oend <= ZSTD_PTRDIFF_MAX. The offsets are measured from
- *     prefixStart, and [prefixStart, oend) is a single object, so it is no larger
- *     than ZSTD_PTRDIFF_MAX anyways. This is additionally enforced by ZSTD_outputEnd().
- *   - Lengths are never added to a position before they are compared to the space
- *     remaining: `length <= oend - op`, where oend - op >= 0 never overflows.
- *     After that check, `op + length <= oend`, so the sum is in range as well.
+ *   - 0 <= op <= oend <= ZSTD_OUTPUT_LIMIT = ZSTD_PTRDIFF_MAX - (1<<18) - WILDCOPY_OVERLENGTH.
+ *     The offsets are measured from prefixStart, and [prefixStart, oend) is a
+ *     single object, so it is no larger than ZSTD_PTRDIFF_MAX anyways. The headroom
+ *     is enforced once per block, see ZSTD_outputEnd(), and lets us add a
+ *     sequence length to any op without a check.
  *   - PTRDIFF_MIN < virtualStart <= 0, because -virtualStart is the size of a
  *     single object (see ZSTD_checkContinuity()). So negating it is always safe.
  *   - litLength < (1<<17) and matchLength < (1<<18), since the largest values the
  *     LL / ML tables can produce are 0x10000 + 0xFFFF and 0x10003 + 0xFFFF. So
  *     sequenceLength + WILDCOPY_OVERLENGTH < (1<<18) + WILDCOPY_OVERLENGTH never
- *     overflows a ptrdiff_t / size_t, even in 32-bit mode.
+ *     overflows a ptrdiff_t / size_t, even in 32-bit mode, when added to a
+ *     position <= ZSTD_OUTPUT_LIMIT.
  *   - Distances that may span two objects (the extDict and the prefix)
  *     are added as size_t, never ptrdiff_t: their sum is <= 2 * ZSTD_PTRDIFF_MAX < SIZE_MAX.
  *   - The offset of a sequence is a size_t that may be up to 2^32 - 1. It is only
@@ -1149,6 +1159,8 @@ size_t ZSTD_execSequence(BYTE* const obase, ptrdiff_t const op,
     ptrdiff_t const virtualStart, const BYTE* const dictEnd)
 {
     size_t const sequenceLength = sequence.litLength + sequence.matchLength;
+    /* oend >= 0, so oend_w >= -WILDCOPY_OVERLENGTH. No overflow. */
+    ptrdiff_t const oend_w = oend - WILDCOPY_OVERLENGTH;
     /* Computed as integers to not form a pointer past the end of the literal buffer.
      * Doesn't wrap, because litLength is small and the literal buffer isn't at the very end of the address space. */
     size_t const iLitEnd = (size_t)*litPtr + sequence.litLength;
@@ -1169,7 +1181,8 @@ size_t ZSTD_execSequence(BYTE* const obase, ptrdiff_t const op,
      */
     if (UNLIKELY(
         iLitEnd > (size_t)litLimit ||
-        sequenceLength + WILDCOPY_OVERLENGTH > (size_t)(oend - op)))
+        /* op <= oend <= ZSTD_OUTPUT_LIMIT, so op + sequenceLength can't overflow */
+        op + (ptrdiff_t)sequenceLength > oend_w))
         return ZSTD_execSequenceEnd(obase, op, oend, sequence, litPtr, litLimit, virtualStart, dictEnd);
 
     /* Assumptions (everything else goes into ZSTD_execSequenceEnd()).
@@ -1865,7 +1878,7 @@ ZSTD_decompressSequences_body(ZSTD_DCtx* dctx,
     BYTE* const obase = ZSTD_outputBase((BYTE*)dst, opStart);
     ptrdiff_t const oend = (dctx->litBufferLocation == ZSTD_not_in_dst) ?
                         ZSTD_outputEnd(opStart, maxDstSize) :
-                        (ptrdiff_t)(dctx->litBuffer - obase);
+                        MIN((ptrdiff_t)(dctx->litBuffer - obase), ZSTD_OUTPUT_LIMIT);
     ptrdiff_t op = opStart;
     const BYTE* litPtr = dctx->litPtr;
     const BYTE* const litEnd = litPtr + dctx->litSize;
@@ -1986,7 +1999,7 @@ ZSTD_decompressSequencesLong_body(
     ptrdiff_t const opStart = ZSTD_outputOffset(dctx, dst, maxDstSize);
     BYTE* const obase = ZSTD_outputBase((BYTE*)dst, opStart);
     ptrdiff_t const oend = (dctx->litBufferLocation == ZSTD_in_dst) ?
-                        (ptrdiff_t)(dctx->litBuffer - obase) :
+                        MIN((ptrdiff_t)(dctx->litBuffer - obase), ZSTD_OUTPUT_LIMIT) :
                         ZSTD_outputEnd(opStart, maxDstSize);
     ptrdiff_t op = opStart;
     const BYTE* litPtr = dctx->litPtr;
@@ -2389,6 +2402,9 @@ ZSTD_decompressBlock_internal(ZSTD_DCtx* dctx,
         RETURN_ERROR_IF((dst == NULL || dstCapacity == 0) && nbSeq > 0, dstSize_tooSmall, "NULL not handled");
         RETURN_ERROR_IF(MEM_64bits() && sizeof(size_t) == sizeof(void*) && (size_t)(-1) - (size_t)dst < (size_t)(1 << 20), dstSize_tooSmall,
                 "invalid dst");
+        /* Sequence execution needs op + sequenceLength to not overflow a ptrdiff_t, see ZSTD_OUTPUT_LIMIT. */
+        RETURN_ERROR_IF(ZSTD_outputOffset(dctx, dst, dstCapacity) > ZSTD_OUTPUT_LIMIT, dstSize_tooSmall,
+                "history is too large");
 
         /* If we could potentially have long offsets, or we might want to use the prefetch decoder,
          * compute information about the share of long offsets, and the maximum nbAdditionalBits.
