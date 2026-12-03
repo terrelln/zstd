@@ -1532,7 +1532,7 @@ ZSTD_decompressSequences_bodySplitLitBuffer( ZSTD_DCtx* dctx,
     const BYTE* litPtr = dctx->litPtr;
     const BYTE* litBufferEnd = dctx->litBufferEnd;
     const BYTE* const prefixStart = (const BYTE*) (dctx->prefixStart);
-    const BYTE* const vBase = (const BYTE*) (dctx->virtualStart);
+    const BYTE* const vBase = (const BYTE*)ZSTD_wrappedPtrAdd(dctx->prefixStart, dctx->virtualStart);
     const BYTE* const dictEnd = (const BYTE*) (dctx->dictEnd);
     DEBUGLOG(5, "ZSTD_decompressSequences_bodySplitLitBuffer (%i seqs)", nbSeq);
 
@@ -1745,7 +1745,7 @@ ZSTD_decompressSequences_body(ZSTD_DCtx* dctx,
     const BYTE* litPtr = dctx->litPtr;
     const BYTE* const litEnd = litPtr + dctx->litSize;
     const BYTE* const prefixStart = (const BYTE*)(dctx->prefixStart);
-    const BYTE* const vBase = (const BYTE*)(dctx->virtualStart);
+    const BYTE* const vBase = (const BYTE*)ZSTD_wrappedPtrAdd(dctx->prefixStart, dctx->virtualStart);
     const BYTE* const dictEnd = (const BYTE*)(dctx->dictEnd);
     DEBUGLOG(5, "ZSTD_decompressSequences_body: nbSeq = %d", nbSeq);
 
@@ -1864,7 +1864,7 @@ ZSTD_decompressSequencesLong_body(
     const BYTE* litPtr = dctx->litPtr;
     const BYTE* litBufferEnd = dctx->litBufferEnd;
     const BYTE* const prefixStart = (const BYTE*) (dctx->prefixStart);
-    const BYTE* const dictStart = (const BYTE*) (dctx->virtualStart);
+    const BYTE* const dictStart = (const BYTE*)ZSTD_wrappedPtrAdd(dctx->prefixStart, dctx->virtualStart);
     const BYTE* const dictEnd = (const BYTE*) (dctx->dictEnd);
 
     /* Regen sequences */
@@ -2119,9 +2119,16 @@ ZSTD_decompressSequencesLong(ZSTD_DCtx* dctx,
  * both the prefix and the extDict. At @p op any offset larger than this
  * is invalid.
  */
-static size_t ZSTD_totalHistorySize(void* curPtr, const void* virtualStart)
+static size_t ZSTD_totalHistorySize(const ZSTD_DCtx* dctx, const void* dst, size_t blockSizeMax)
 {
-    return (size_t)ZSTD_wrappedPtrDiff((const BYTE*)curPtr, (const BYTE*)virtualStart);
+    /* blockSizeMax <= dstCapacity, so dst + blockSizeMax is within the same object as prefixStart.
+     * Without any room there is nothing to measure from, only the extDict can be referenced.
+     * The prefix and extDict are separate objects, so their sizes are added as size_t.
+     * Each is <= ZSTD_PTRDIFF_MAX, so the sum can't overflow. */
+    size_t const prefixSize = blockSizeMax == 0 ? 0 : ZSTD_segmentSize(dst, dctx->prefixStart) + blockSizeMax;
+    size_t const extDictSize = (size_t)(-dctx->virtualStart);
+    assert(dctx->virtualStart <= 0);
+    return prefixSize + extDictSize;
 }
 
 typedef struct {
@@ -2220,7 +2227,7 @@ ZSTD_decompressBlock_internal(ZSTD_DCtx* dctx,
          * Additionally, take the min with dstCapacity to ensure that the totalHistorySize fits in a size_t.
          */
         size_t const blockSizeMax = MIN(dstCapacity, ZSTD_blockSizeMax(dctx));
-        size_t const totalHistorySize = ZSTD_totalHistorySize(ZSTD_maybeNullPtrAdd(dst, (ptrdiff_t)blockSizeMax), (BYTE const*)dctx->virtualStart);
+        size_t const totalHistorySize = ZSTD_totalHistorySize(dctx, dst, blockSizeMax);
         /* isLongOffset must be true if there are long offsets.
          * Offsets are long if they are larger than ZSTD_maxShortOffset().
          * We don't expect that to be the case in 64-bit mode.
@@ -2300,12 +2307,13 @@ ZSTD_decompressBlock_internal(ZSTD_DCtx* dctx,
 }
 
 
-ZSTD_ALLOW_POINTER_OVERFLOW_ATTR
 void ZSTD_checkContinuity(ZSTD_DCtx* dctx, const void* dst, size_t dstSize)
 {
     if (dst != dctx->previousDstEnd && dstSize > 0) {   /* not contiguous */
+        /* The old prefix becomes the extDict. It is a single object, so its size is <= ZSTD_PTRDIFF_MAX. */
+        size_t const prefixSize = ZSTD_segmentSize(dctx->previousDstEnd, dctx->prefixStart);
         dctx->dictEnd = dctx->previousDstEnd;
-        dctx->virtualStart = (const char*)dst - ((const char*)(dctx->previousDstEnd) - (const char*)(dctx->prefixStart));
+        dctx->virtualStart = -(ptrdiff_t)prefixSize;
         dctx->prefixStart = dst;
         dctx->previousDstEnd = dst;
     }
@@ -2317,10 +2325,10 @@ void ZSTD_checkContinuity(ZSTD_DCtx* dctx, const void* dst, size_t dstSize)
      * valid as long as a single byte of the dictionary is in the window.
      */
     if (dstSize > 0 && dctx->isFrameDecompression && dctx->decodedSize > 0 && dctx->decodedSize >= dctx->fParams.windowSize) {
-        size_t const prefixSize = (size_t)((const char*)dctx->previousDstEnd - (const char*)dctx->prefixStart);
-        size_t const extDictSize = (size_t)((const char*)dctx->prefixStart - (const char*)dctx->virtualStart);
+        size_t const prefixSize = ZSTD_segmentSize(dctx->previousDstEnd, dctx->prefixStart);
+        size_t const extDictSize = (size_t)(-dctx->virtualStart);
         U64 const maxExtDictSize = prefixSize < dctx->fParams.windowSize ? dctx->fParams.windowSize - prefixSize : 0;
-        dctx->virtualStart = (const char*)dctx->prefixStart - (size_t)MIN((U64)extDictSize, maxExtDictSize);
+        dctx->virtualStart = -(ptrdiff_t)(size_t)MIN((U64)extDictSize, maxExtDictSize);
     }
 }
 

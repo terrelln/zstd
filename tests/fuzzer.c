@@ -1004,7 +1004,7 @@ static void test_decompressContinueWithoutBegin(unsigned tnb)
 
 typedef struct {
     const void* prefixStart;
-    const void* virtualStart;
+    ptrdiff_t virtualStart;
     const void* dictEnd;
     const void* previousDstEnd;
 } FUZ_DCtxHistory;
@@ -3533,7 +3533,7 @@ static void FUZ_checkEmptyDDict(const ZSTD_DDict* ddict)
     CHECK(ZSTD_DDict_dictContent(ddict) == NULL);
     CHECK_EQ(ZSTD_DDict_dictSize(ddict), 0);
     CHECK_Z(ZSTD_decompressBegin_usingDDict(dctx, ddict));
-    CHECK(dctx->prefixStart == NULL && dctx->virtualStart == NULL);
+    CHECK(dctx->prefixStart == NULL && dctx->virtualStart == 0);
     CHECK(dctx->dictEnd == NULL && dctx->previousDstEnd == NULL);
     ZSTD_copyDDictParameters(dctx, ddict);
     CHECK(dctx->dictEnd == NULL && dctx->previousDstEnd == NULL);

@@ -133,7 +133,11 @@ struct ZSTD_DCtx_s
     U32 workspace[HUF_DECOMPRESS_WORKSPACE_SIZE_U32];   /* space needed when building huffman tables */
     const void* previousDstEnd;   /* detect continuity */
     const void* prefixStart;      /* start of current segment */
-    const void* virtualStart;     /* virtual start of previous segment if it was just before current one */
+    ptrdiff_t virtualStart;       /* virtual start of previous segment if it was just before current one,
+                                   * as an offset from prefixStart. Always <= 0 (and > PTRDIFF_MIN).
+                                   * -virtualStart is the size of the extDict, which is [dictEnd + virtualStart, dictEnd).
+                                   * This is an offset, rather than a pointer, because prefixStart + virtualStart is
+                                   * not generally within a valid object. */
     const void* dictEnd;          /* end of previous segment */
     size_t expected;
     ZSTD_FrameHeader fParams;
@@ -243,6 +247,16 @@ MEM_STATIC int ZSTD_DCtx_get_bmi2(const struct ZSTD_DCtx_s *dctx) {
  * @return : size of dictionary header (size of magic number + dict ID + entropy tables) */
 size_t ZSTD_loadDEntropy(ZSTD_entropyDTables_t* entropy,
                    const void* const dict, size_t const dictSize);
+
+/*! ZSTD_segmentSize() :
+ *  @return end - start, for two pointers into (or one past the end of) the same object.
+ *  Additionally defines NULL - NULL == 0, which the decoder state
+ *  uses to represent "no history", but pointer subtraction does not define.
+ *  A single object is no larger than PTRDIFF_MAX, so the result can safely be cast to ptrdiff_t. */
+MEM_STATIC size_t ZSTD_segmentSize(const void* end, const void* start)
+{
+    return end == start ? 0 : (size_t)((const char*)end - (const char*)start);
+}
 
 /*! ZSTD_checkContinuity() :
  *  check if next `dst` follows previous position, where decompression ended.
