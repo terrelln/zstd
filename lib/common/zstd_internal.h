@@ -217,18 +217,23 @@ typedef enum {
 MEM_STATIC FORCE_INLINE_ATTR
 void ZSTD_wildcopy(void* dst, const void* src, size_t length, ZSTD_overlap_e const ovtype)
 {
-    ptrdiff_t diff = (BYTE*)dst - (const BYTE*)src;
     const BYTE* ip = (const BYTE*)src;
     BYTE* op = (BYTE*)dst;
     BYTE* const oend = op + length;
 
-    if (ovtype == ZSTD_overlap_src_before_dst && diff < WILDCOPY_VECLEN) {
+    /* dst & src are only guaranteed to be in the same object for ZSTD_overlap_src_before_dst.
+     * Subtracting pointers into different objects is undefined behavior,
+     * so only do it for that mode. */
+    if (ovtype == ZSTD_overlap_src_before_dst && (op - ip) < WILDCOPY_VECLEN) {
         /* Handle short offset copies. */
         do {
             COPY8(op, ip);
         } while (op < oend);
     } else {
-        assert(diff >= WILDCOPY_VECLEN || diff <= -WILDCOPY_VECLEN);
+        assert(ovtype != ZSTD_overlap_src_before_dst || (op - ip) >= WILDCOPY_VECLEN);
+        assert(ovtype != ZSTD_no_overlap ||
+               (ptrdiff_t)((size_t)op - (size_t)ip) >= WILDCOPY_VECLEN ||
+               (ptrdiff_t)((size_t)op - (size_t)ip) <= -WILDCOPY_VECLEN);
         /* Separate out the first COPY16() call because the copy length is
          * almost certain to be short, so the branches have different
          * probabilities. Since it is almost certain to be short, only do
