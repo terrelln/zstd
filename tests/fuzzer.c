@@ -849,32 +849,27 @@ static void test_decompressHuffmanTable(unsigned tnb)
     DISPLAYLEVEL(3, "OK \n");
 }
 
-/* Size of the literals of the block built by FUZ_writeSplitLitBlock().
- * It is larger than the decoder's 64 KB extra literal buffer, so the first
- * kSplitLitInDst literals are stored at the end of the block's area in dst. */
-#define kSplitLitSize (64 KB + 112)
-#define kSplitLitInDst (kSplitLitSize - 64 KB)
-#define kSplitLitBlockMaxSize (kSplitLitSize + 3 + 9)
+/* Number of literals of the blocks built by FUZ_writeLitsOverlapBlock(). */
+#define kLitsOverlapSize 4208
+#define kLitsOverlapBlockMaxSize (kLitsOverlapSize + 3 + 9)
 
 /* Writes a compressed block (without block header) with raw literals and 2 sequences,
  * which decodes to 48 literals, a match of 65539+seq1MLExtra bytes at offset 1,
  * 49 literals, a match of 3 bytes at offset 1, and the remaining literals.
- * The block decodes to more than ZSTD_BLOCKSIZE_MAX bytes, so the first match runs
- * up to (or past) the literals that are stored in dst.
  * Writes the expected output to expected, which must hold
- * FUZ_splitLitBlockDecodedSize(seq1MLExtra) bytes.
+ * FUZ_litsOverlapBlockDecodedSize(seq1MLExtra) bytes.
  * @return : size of the block */
-static size_t FUZ_writeSplitLitBlock(BYTE* block, BYTE* expected, U32 seq1MLExtra)
+static size_t FUZ_writeLitsOverlapBlock(BYTE* block, BYTE* expected, U32 seq1MLExtra)
 {
     U32 const seq1ML = 65539 + seq1MLExtra;
     BYTE* op = block;
     size_t i;
 
     /* Literals section header: raw literals, 3 byte header */
-    MEM_writeLE24(op, (U32)(kSplitLitSize << 4) | (3 << 2));
+    MEM_writeLE24(op, (U32)(kLitsOverlapSize << 4) | (3 << 2));
     op += 3;
-    for (i = 0; i < kSplitLitSize; i++) {
-        *op++ = i < kSplitLitInDst ? (BYTE)(i + 1) : 0xCC;
+    for (i = 0; i < kLitsOverlapSize; i++) {
+        *op++ = (BYTE)(i % 251 + 1);
     }
 
     /* Sequences section header: 2 sequences, LL & OF RLE, ML predefined.
@@ -896,76 +891,107 @@ static size_t FUZ_writeSplitLitBlock(BYTE* block, BYTE* expected, U32 seq1MLExtr
     {   BYTE* eop = expected;
         memcpy(eop, block + 3, 48);
         eop += 48;
-        memset(eop, 48, seq1ML);
+        memset(eop, block[3 + 47], seq1ML);
         eop += seq1ML;
         memcpy(eop, block + 3 + 48, 49);
         eop += 49;
-        memset(eop, 97, 3);
+        memset(eop, block[3 + 48 + 48], 3);
         eop += 3;
-        memcpy(eop, block + 3 + 97, kSplitLitSize - 97);
+        memcpy(eop, block + 3 + 97, kLitsOverlapSize - 97);
     }
 
-    assert((size_t)(op - block) <= kSplitLitBlockMaxSize);
+    assert((size_t)(op - block) <= kLitsOverlapBlockMaxSize);
     return (size_t)(op - block);
 }
 
-static size_t FUZ_splitLitBlockDecodedSize(U32 seq1MLExtra)
+static size_t FUZ_litsOverlapBlockDecodedSize(U32 seq1MLExtra)
 {
-    return kSplitLitSize + 65539 + seq1MLExtra + 3;
+    return kLitsOverlapSize + 65539 + seq1MLExtra + 3;
 }
 
-static void test_decompressSplitLitBuffer(unsigned tnb)
+/* When the literals don't fit after the block's output, they are stored at the end of the
+ * region where the block is output, and the output catches up to them while it is decoded.
+ * The decoder must never let the output overwrite literals that haven't been read yet. */
+static void test_decompressLitsOverlap(unsigned tnb)
 {
-    /* The literals are split, rather than stored after the block's output, because
-     * dstCapacity <= ZSTD_BLOCKSIZE_MAX + litSize + 2 * WILDCOPY_OVERLENGTH. */
-    size_t const dstCapacity = ZSTD_BLOCKSIZE_MAX + kSplitLitSize + 64;
-    size_t const srcCapacity = ZSTD_FRAMEHEADERSIZE_MAX + ZSTD_blockHeaderSize + kSplitLitBlockMaxSize;
-    /* seq1MLExtra = 65371 : The first match ends 18 bytes before the next literals,
-     *                       so the literals are copied to an overlapping position.
-     * seq1MLExtra = 65460 : The first match overwrites the next literals. */
-    U32 const seq1MLExtras[] = { 65371, 65460 };
+    size_t const srcCapacity = ZSTD_FRAMEHEADERSIZE_MAX + ZSTD_blockHeaderSize + kLitsOverlapBlockMaxSize;
+    /* With seq1MLExtra = exactFit, the block decodes to exactly ZSTD_BLOCKSIZE_MAX bytes, which
+     * are the only bytes of dst that we give the decoder. The literals fill the end of dst, and
+     * the output catches up to them at the very end of each sequence.
+     * With seq1MLExtra = exactFit + 3 the second sequence would overwrite 3 literals, and with
+     * the larger ones the first sequence would overwrite the next literals. */
+    U32 const exactFit = (U32)(ZSTD_BLOCKSIZE_MAX - FUZ_litsOverlapBlockDecodedSize(0));
+    struct { U32 seq1MLExtra; int mustSucceed; } const testCases[] = {
+        { 0, 1 }, { 1000, 1 }, { exactFit - 1, 1 }, { exactFit, 1 },
+        { exactFit + 1, 0 }, { exactFit + 3, 0 }, { 65371, 0 }, { 65460, 0 }
+    };
     BYTE* const src = (BYTE*)malloc(srcCapacity);
-    BYTE* const dst = (BYTE*)malloc(dstCapacity);
-    BYTE* const expected = (BYTE*)malloc(dstCapacity);
     ZSTD_DCtx* const dctx = ZSTD_createDCtx();
     size_t i;
-    int anySucceeded = 0;
-    CHECK(src != NULL && dst != NULL && expected != NULL && dctx != NULL);
+    CHECK(src != NULL && dctx != NULL);
 
-    DISPLAYLEVEL(3, "test%3u : decompress block with split literals overrun by output : ", tnb);
-    for (i = 0; i < COUNTOF(seq1MLExtras); i++) {
-        size_t const decodedSize = FUZ_splitLitBlockDecodedSize(seq1MLExtras[i]);
+    DISPLAYLEVEL(3, "test%3u : decompress blocks with literals overlapping the output : ", tnb);
+    for (i = 0; i < COUNTOF(testCases); i++) {
+        U32 const seq1MLExtra = testCases[i].seq1MLExtra;
+        size_t const decodedSize = FUZ_litsOverlapBlockDecodedSize(seq1MLExtra);
+        /* No slack: ASAN catches any write outside of the output */
+        BYTE* const dst = (BYTE*)malloc(decodedSize);
+        BYTE* const expected = (BYTE*)malloc(decodedSize);
         size_t blockSize;
         size_t r;
-        CHECK(decodedSize <= dstCapacity);
+        CHECK(dst != NULL && expected != NULL);
 
         /* The block API has no ZSTD_BLOCKSIZE_MAX limit on the decoded size,
          * so the decoder must either reject the block or decode it correctly. */
-        blockSize = FUZ_writeSplitLitBlock(src, expected, seq1MLExtras[i]);
+        blockSize = FUZ_writeLitsOverlapBlock(src, expected, seq1MLExtra);
         CHECK_Z( ZSTD_decompressBegin(dctx) );
-        r = ZSTD_decompressBlock(dctx, dst, dstCapacity, src, blockSize);
+        r = ZSTD_decompressBlock(dctx, dst, decodedSize, src, blockSize);
         if (!ZSTD_isError(r)) {
             CHECK_EQ(r, decodedSize);
             CHECK(!memcmp(dst, expected, decodedSize));
-            anySucceeded = 1;
+        } else {
+            CHECK(!testCases[i].mustSucceed);
         }
 
         /* Wrap the block in a frame with windowLog 17, so blockSizeMax = ZSTD_BLOCKSIZE_MAX.
-         * The frame must be rejected, because the block decodes to more than blockSizeMax. */
+         * A block that decodes to more than blockSizeMax must be rejected. */
         MEM_writeLE32(src, ZSTD_MAGICNUMBER);
         src[4] = 0x00; /* Frame header descriptor: no content size, no checksum, no dictID */
         src[5] = 0x38; /* Window descriptor: windowLog 17 */
-        blockSize = FUZ_writeSplitLitBlock(src + 9, expected, seq1MLExtras[i]);
+        blockSize = FUZ_writeLitsOverlapBlock(src + 9, expected, seq1MLExtra);
         MEM_writeLE24(src + 6, 1 /* last block */ | ((U32)bt_compressed << 1) | (U32)(blockSize << 3));
-        r = ZSTD_decompress(dst, dstCapacity, src, 9 + blockSize);
-        CHECK(ZSTD_isError(r));
+        r = ZSTD_decompress(dst, decodedSize, src, 9 + blockSize);
+        if (decodedSize > ZSTD_BLOCKSIZE_MAX) {
+            CHECK(ZSTD_isError(r));
+        } else if (testCases[i].mustSucceed) {
+            CHECK_EQ(r, decodedSize);
+            CHECK(!memcmp(dst, expected, decodedSize));
+        } else if (!ZSTD_isError(r)) {
+            CHECK_EQ(r, decodedSize);
+            CHECK(!memcmp(dst, expected, decodedSize));
+        }
+
+        /* The same, streamed directly into an output buffer of exactly the right size */
+        if (decodedSize <= ZSTD_BLOCKSIZE_MAX) {
+            ZSTD_inBuffer in = { src, 9 + blockSize, 0 };
+            ZSTD_outBuffer out = { dst, decodedSize, 0 };
+            memset(dst, 0, decodedSize);
+            CHECK_Z( ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only) );
+            CHECK_Z( ZSTD_DCtx_setParameter(dctx, ZSTD_d_stableOutBuffer, 1) );
+            r = ZSTD_decompressStream(dctx, &out, &in);
+            if (testCases[i].mustSucceed) CHECK_Z(r);
+            if (!ZSTD_isError(r) && r == 0) {
+                CHECK_EQ(out.pos, decodedSize);
+                CHECK(!memcmp(dst, expected, decodedSize));
+            }
+            CHECK_Z( ZSTD_DCtx_setParameter(dctx, ZSTD_d_stableOutBuffer, 0) );
+        }
+        free(expected);
+        free(dst);
     }
-    CHECK(anySucceeded); /* Must not reject all blocks */
     DISPLAYLEVEL(3, "OK \n");
 
     ZSTD_freeDCtx(dctx);
-    free(expected);
-    free(dst);
     free(src);
 }
 
@@ -3768,7 +3794,7 @@ static int basicUnitTests(U32 const seed, double compressibility)
 
     test_decoderPointerBoundaries(testNb++);
 
-    test_decompressSplitLitBuffer(testNb++);
+    test_decompressLitsOverlap(testNb++);
 
     test_decompressContinueWithoutBegin(testNb++);
 
