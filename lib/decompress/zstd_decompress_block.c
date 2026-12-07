@@ -70,47 +70,26 @@ size_t ZSTD_getcBlockSize(const void* src, size_t srcSize,
     }
 }
 
-/* Allocate buffer for literals, either after the current block's output in dst,
- * or in dctx->litBuffer.
- * @return : the buffer that the literals should be written to. */
+/* Small literals use litBuffer with zeroed wildcopy padding. Large literals use
+ * [dst + dstCapacity - litSize, dst + dstCapacity), without padding.
+ * For a block that fits, output never passes unread literals.
+ * ZSTD_decompressSequences() protects them and moves the tail to litBuffer.
+ * @pre litSize <= dstCapacity */
 static BYTE* ZSTD_allocateLiteralsBuffer(ZSTD_DCtx* dctx, void* const dst, const size_t dstCapacity, const size_t litSize)
 {
-    size_t const blockSizeMax = ZSTD_blockSizeMax(dctx);
-    assert(litSize <= blockSizeMax);
-    if (dstCapacity > blockSizeMax + WILDCOPY_OVERLENGTH + litSize + WILDCOPY_OVERLENGTH) {
-        /* If we have writable space after the end of the block, put the
-         * literals there. The caller is responsible for only passing a
-         * dstCapacity that doesn't overlap anything that must be preserved,
-         * like the extDict of our window.
-         */
-        dctx->litBufferLocation = ZSTD_in_dst;
-        return (BYTE*)dst + blockSizeMax + WILDCOPY_OVERLENGTH;
+    assert(litSize <= dstCapacity);
+    if (litSize <= ZSTD_LITBUFFER_SIZE) {
+        dctx->litBufferLocation = ZSTD_not_in_dst;
+        ZSTD_memset(dctx->litBuffer + litSize, 0, WILDCOPY_OVERLENGTH);
+        return dctx->litBuffer;
     }
-    /* Otherwise, the literals are stored in the scratch buffer,
-     * which is large enough to hold any block's literals plus padding.
-     */
-    assert(litSize + WILDCOPY_OVERLENGTH <= sizeof(dctx->litBuffer));
-    dctx->litBufferLocation = ZSTD_not_in_dst;
-    return dctx->litBuffer;
+    dctx->litBufferLocation = ZSTD_in_dst;
+    return (BYTE*)ZSTD_maybeNullPtrAdd(dst, (ptrdiff_t)(dstCapacity - litSize));
 }
 
-/**
- * Zeros the bytes directly after the decompressed literals so that over-reads
- * only read zeros, rather than potentially uninitialized memory, or bytes from
- * prior decompressions.
- */
-static void ZSTD_zeroLiteralsBufferPadding(BYTE* litBuffer, size_t litSize)
-{
-    ZSTD_memset(litBuffer + litSize, 0, WILDCOPY_OVERLENGTH);
-}
-
-/*! ZSTD_decodeLiteralsBlock() :
- * Where it is possible to do so without being stomped by the output during decompression, the literals block will be stored
- * in the dstBuffer.  If there is room to do so, it will be stored in full in the excess dst space after where the current
- * block will be output.  Otherwise it will be stored in dctx->litBuffer.
- *
- * @return : nb of bytes read from src (< srcSize )
- *  note : symbol not declared but exposed for fullbench */
+/* Decode literals into litBuffer or the end of dst; raw literals may reference src.
+ * dstCapacity is the block's allowed output space.
+ * @return bytes consumed from src, or an error */
 static size_t ZSTD_decodeLiteralsBlock(ZSTD_DCtx* dctx,
                           const void* src, size_t srcSize,   /* note : srcSize < BLOCKSIZE */
                           void* dst, size_t dstCapacity)
@@ -213,7 +192,6 @@ static size_t ZSTD_decodeLiteralsBlock(ZSTD_DCtx* dctx,
                 }
                 RETURN_ERROR_IF(HUF_isError(hufSuccess), corruption_detected, "");
 
-                ZSTD_zeroLiteralsBufferPadding(litBuffer, litSize);
                 dctx->litPtr = litBuffer;
                 dctx->litSize = litSize;
                 dctx->litEntropy = 1;
@@ -249,7 +227,6 @@ static size_t ZSTD_decodeLiteralsBlock(ZSTD_DCtx* dctx,
                     BYTE* const litBuffer = ZSTD_allocateLiteralsBuffer(dctx, dst, dstCapacity, litSize);
                     RETURN_ERROR_IF(litSize+lhSize > srcSize, corruption_detected, "");
                     ZSTD_memcpy(litBuffer, istart + lhSize, litSize);
-                    ZSTD_zeroLiteralsBufferPadding(litBuffer, litSize);
                     dctx->litPtr = litBuffer;
                     dctx->litSize = litSize;
                     return lhSize+litSize;
@@ -287,7 +264,6 @@ static size_t ZSTD_decodeLiteralsBlock(ZSTD_DCtx* dctx,
                 RETURN_ERROR_IF(expectedWriteSize < litSize, dstSize_tooSmall, "");
                 {   BYTE* const litBuffer = ZSTD_allocateLiteralsBuffer(dctx, dst, dstCapacity, litSize);
                     ZSTD_memset(litBuffer, istart[lhSize], litSize);
-                    ZSTD_zeroLiteralsBufferPadding(litBuffer, litSize);
                     dctx->litPtr = litBuffer;
                 }
                 dctx->litSize = litSize;
@@ -1509,7 +1485,9 @@ static void ZSTD_copyMatchExact(BYTE* dst, const BYTE* src, size_t length)
 }
 
 /* Check and copy one sequence exactly, including overlapping literals and matches.
- * Used for declined sequences and the last sequence of a block. */
+ * Used for declined sequences and the last sequence of a block.
+ * With in-dst literals, corrupt output may pass unread literals; the final
+ * last-literals check rejects the block if that happens. */
 FORCE_NOINLINE size_t
 ZSTD_execSequenceExact(BYTE* op, BYTE* const oend, seq_t const sequence,
                        const BYTE** litPtr, const BYTE* const litEnd,
@@ -1545,7 +1523,13 @@ ZSTD_execSequenceExact(BYTE* op, BYTE* const oend, seq_t const sequence,
 /* Decodes and executes the sequences of a block, then copies the last literals.
  * Runs the fast loop whenever it can make progress, and ZSTD_execSequenceExact()
  * for the sequences that the loop declines and for the end of the block.
- * The regular and the prefetching loops share the queue of decoded sequences. */
+ * The regular and the prefetching loops share the queue of decoded sequences.
+ *
+ * In-dst literals constrain the fast output limit to the first unread literal.
+ * The gap shrinks by matchLength each sequence and stays nonnegative for a valid
+ * block. Consuming literals advances that limit, so the fast loop can run again.
+ * Move the last ZSTD_LITBUFFER_SIZE literals to litBuffer for readable padding.
+ * If output gets too close before then, finish with exact copies. */
 DONT_VECTORIZE
 static size_t
 ZSTD_decompressSequences(ZSTD_DCtx* dctx, void* dst, size_t maxDstSize,
@@ -1553,19 +1537,19 @@ ZSTD_decompressSequences(ZSTD_DCtx* dctx, void* dst, size_t maxDstSize,
                    const ZSTD_longOffset_e isLongOffset, int const usePrefetch)
 {
     BYTE* const ostart = (BYTE*)dst;
-    /* In-dst literals start at dst + blockSizeMax + WILDCOPY_OVERLENGTH, see
-     * ZSTD_allocateLiteralsBuffer(). The output ends where they begin, so it
-     * can't overwrite the literals that haven't been read yet. */
-    BYTE* const oend = (dctx->litBufferLocation == ZSTD_not_in_dst) ?
-                        (BYTE*)ZSTD_maybeNullPtrAdd(ostart, (ptrdiff_t)maxDstSize) :
-                        ostart + ZSTD_blockSizeMax(dctx) + WILDCOPY_OVERLENGTH;
+    BYTE* const oend = (BYTE*)ZSTD_maybeNullPtrAdd(ostart, (ptrdiff_t)maxDstSize);
     BYTE* op = ostart;
     const BYTE* litPtr = dctx->litPtr;
-    const BYTE* const litEnd = litPtr + dctx->litSize;
+    const BYTE* litEnd = litPtr + dctx->litSize;
+    /* Whether the literals are stored at the end of the output buffer */
+    int litsInDst = (dctx->litBufferLocation == ZSTD_in_dst);
     const BYTE* const prefixStart = (const BYTE*)(dctx->prefixStart);
     const BYTE* const dictEnd = (const BYTE*)(dctx->dictEnd);
     DEBUGLOG(5, "ZSTD_decompressSequences: nbSeq = %d", nbSeq);
-    assert(dctx->litBufferLocation == ZSTD_not_in_dst || oend == litPtr);
+
+    /* The fast loop stops 2 * WILDCOPY_OVERLENGTH bytes before the end of the literals in the output buffer */
+    ZSTD_STATIC_ASSERT(ZSTD_LITBUFFER_SIZE >= 2 * WILDCOPY_OVERLENGTH);
+    assert(!litsInDst || litEnd == oend);
 
     /* Regen sequences */
     if (nbSeq) {
@@ -1592,7 +1576,6 @@ ZSTD_decompressSequences(ZSTD_DCtx* dctx, void* dst, size_t maxDstSize,
 
         /* Address prefixStart through the writable output pointer. */
         state.out = ostart - outStart;
-        state.outLimit = outLimit;
         state.dictEnd = dictEnd;
         /* Clamped for the fast loop, which only makes it stop sooner. */
         state.extDictSize = (ptrdiff_t)MIN(extDictSize, (size_t)ZSTD_OUTPUT_LIMIT);
@@ -1608,19 +1591,40 @@ ZSTD_decompressSequences(ZSTD_DCtx* dctx, void* dst, size_t maxDstSize,
 
         while (state.seqsLeft > 0) {
             ptrdiff_t const outIdx = (ptrdiff_t)(op - prefixStart);
+            ptrdiff_t outLimitNow = outLimit;
+
+            /* If few enough literals are left in the output buffer, move them to litBuffer,
+             * out of the way. This also gives them the padding that the fast loop needs. */
+            if (litsInDst && (size_t)(litEnd - litPtr) < ZSTD_LITBUFFER_SIZE) {
+                size_t const remaining = (size_t)(litEnd - litPtr);
+                ZSTD_memcpy(dctx->litBuffer, litPtr, remaining);
+                ZSTD_memset(dctx->litBuffer + remaining, 0, WILDCOPY_OVERLENGTH);
+                litPtr = dctx->litBuffer;
+                litEnd = litPtr + remaining;
+                litsInDst = 0;
+            }
+            /* If the literals are in the output buffer, the output can only go up to the ones that haven't been read. */
+            if (litsInDst) {
+                outLimitNow = MIN(outLimitNow, (ptrdiff_t)(litPtr - prefixStart));
+            }
 
             /* Run the fast loop, if it can run, until it can't make progress. */
             if (state.queued < queueDepth && state.seqsLeft - state.queued >= 2 && 0 <= outIdx
-                && outLimit - outIdx >= 2 * WILDCOPY_OVERLENGTH) {
+                && outLimitNow - outIdx >= 2 * WILDCOPY_OVERLENGTH) {
+                int const seqsLeft = state.seqsLeft;
                 state.outIdx = outIdx;
+                state.outLimit = outLimitNow;
                 state.litPtr = litPtr;
-                /* Literals are readable WILDCOPY_OVERLENGTH bytes past the end. */
-                state.litLimit = litEnd;
+                /* Literals are readable WILDCOPY_OVERLENGTH bytes past the end, unless they are in the output
+                 * buffer, then there is nothing after them. So the loop stops before them. */
+                state.litLimit = litsInDst ? litEnd - ZSTD_LITBUFFER_SIZE : litEnd;
                 seqLoop(&state);
                 op = state.out + state.outIdx;
                 litPtr = state.litPtr;
                 /* Short literal runs can pass litEnd into the readable padding. */
                 RETURN_ERROR_IF(litPtr > litEnd, corruption_detected, "try to read beyond literal buffer");
+                /* If it stopped at the output limit, the limit can move now, so run it again. */
+                if (state.seqsLeft != seqsLeft) continue;
             }
 
             /* Fill the queue, then execute its oldest sequence when full or draining.
@@ -1663,7 +1667,8 @@ ZSTD_decompressSequences(ZSTD_DCtx* dctx, void* dst, size_t maxDstSize,
         DEBUGLOG(6, "copy last literals : %u", (U32)lastLLSize);
         RETURN_ERROR_IF(lastLLSize > (size_t)(oend-op), dstSize_tooSmall, "");
         if (op != NULL) {
-            ZSTD_memcpy(op, litPtr, lastLLSize);
+            /* In-dst literals may overlap the destination. */
+            ZSTD_memmove(op, litPtr, lastLLSize);
             op += lastLLSize;
     }   }
 
